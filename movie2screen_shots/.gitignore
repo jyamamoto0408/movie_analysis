@@ -1,0 +1,4 @@
+profile/
+captures/
+.env
+node_modules/

@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.DS_Store
+output/
+output_text/
+
+# 作業用の録音・文字起こし出力（誤コミット防止）
+out.mp3
+out.txt
+out.srt

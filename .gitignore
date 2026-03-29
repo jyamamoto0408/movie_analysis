@@ -1,0 +1,42 @@
+# --- Python (movie2text / movie_bundle) ---
+**/__pycache__/
+**/.pytest_cache/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+ENV/
+.env
+!.env.example
+
+# 録音・文字起こし出力（movie2text）
+movie2text/output/
+movie2text/output_text/
+*.mp3
+*.wav
+out.mp3
+out.txt
+out.srt
+
+# 一括バンドルの作業ディレクトリ・成果物
+movie_bundle/sessions/
+movie_bundle/out/
+*.zip
+
+# --- Node.js (movie2screen_shots) ---
+movie2screen_shots/node_modules/
+
+# スクショ保存・ローカル Chrome プロフィール試行時など
+movie2screen_shots/captures/
+movie2screen_shots/profile/
+
+# --- OS / エディタ ---
+.DS_Store
+Thumbs.db
+ehthumbs.db
+*.log
+
+# Playwright（将来のレポート用）
+**/test-results/
+**/playwright-report/
