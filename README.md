@@ -37,7 +37,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-既に `venv` フォルダで運用している場合は、その venv をそのまま使って構いません（下記一括実行の既定パスは `movie2text\venv\Scripts\python.exe` です）。
+既に `venv` 名で作っている場合もそのまま使えます。一括実行 `run_bundle.py` は **`movie2text\.venv` を優先**し、無ければ **`movie2text\venv`**、どちらも無ければ **実行中の `python` と同じインタープリタ**を使います。
 
 ### 2. movie2screen_shots
 
@@ -59,13 +59,16 @@ npm.cmd test
 
 **実行前に Chrome をすべて閉じる**こと（movie2screen_shots の README と同じ）。
 
-ルートから（`movie2text` の Python を明示する例。仮想環境名は環境に合わせて読み替え: `venv` または `.venv`）:
+**`.\movie_bundle\run_bundle.py` 単体では実行できません。** `.py` が Visual Studio Code に関連付けられているとエディタだけが開きます。必ず **`python` を付けて**実行してください。
+
+`movie2text\.venv` がある場合は省略時に自動で使われます。
 
 ```powershell
 cd c:\Users\j-yam\cursor_src\movie_analysis
-.\movie2text\venv\Scripts\python.exe .\movie_bundle\run_bundle.py "https://www.youtube.com/watch?v=VIDEO_ID"
-# 例: .venv を使う場合
+python .\movie_bundle\run_bundle.py "https://www.youtube.com/watch?v=VIDEO_ID"
+# 明示する場合（優先は .venv）
 # .\movie2text\.venv\Scripts\python.exe .\movie_bundle\run_bundle.py "https://..."
+# .\movie2text\venv\Scripts\python.exe .\movie_bundle\run_bundle.py "https://..."
 ```
 
 主なオプション:

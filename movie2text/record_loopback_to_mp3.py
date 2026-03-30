@@ -90,7 +90,13 @@ def _list_recording_targets() -> None:
         p.terminate()
 
 
-def record_to_wav(wav_path: Path, duration_sec: float | None, speaker_name: str | None) -> None:
+def record_to_wav(
+    wav_path: Path,
+    duration_sec: float | None,
+    speaker_name: str | None,
+    *,
+    stop_marker: Path | None = None,
+) -> None:
     p = pyaudio.PyAudio()
     try:
         device = _resolve_loopback(p, speaker_name)
@@ -102,7 +108,14 @@ def record_to_wav(wav_path: Path, duration_sec: float | None, speaker_name: str 
         if duration_sec is not None:
             print(f"Recording... {duration_sec:.0f}s", file=sys.stderr, flush=True)
         else:
-            print("Recording... stop with Ctrl+C", file=sys.stderr, flush=True)
+            if stop_marker is not None:
+                print(
+                    f"Recording... stop when marker file appears: {stop_marker}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print("Recording... stop with Ctrl+C", file=sys.stderr, flush=True)
 
         frames: list[bytes] = []
         stream = p.open(
@@ -118,10 +131,16 @@ def record_to_wav(wav_path: Path, duration_sec: float | None, speaker_name: str 
                 total_frames = int(rate / 1024 * duration_sec)
                 for _ in range(total_frames):
                     frames.append(stream.read(1024, exception_on_overflow=False))
+                    if stop_marker is not None and stop_marker.is_file():
+                        print("Stopped (stop marker).", file=sys.stderr, flush=True)
+                        break
             else:
                 try:
                     while True:
                         frames.append(stream.read(1024, exception_on_overflow=False))
+                        if stop_marker is not None and stop_marker.is_file():
+                            print("Stopped (stop marker).", file=sys.stderr, flush=True)
+                            break
                 except KeyboardInterrupt:
                     print("Stopped.", file=sys.stderr)
         finally:
@@ -173,6 +192,13 @@ def main() -> None:
     parser.add_argument("--transcribe", action="store_true", help="Transcribe after recording")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Whisper model (default: {DEFAULT_MODEL})")
     parser.add_argument("--language", default=DEFAULT_LANGUAGE, help=f"Language code (default: {DEFAULT_LANGUAGE})")
+    parser.add_argument(
+        "--stop-marker",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="While recording without -d, exit cleanly when this file is created (for orchestrators).",
+    )
     args = parser.parse_args()
 
     if args.list_devices:
@@ -186,7 +212,12 @@ def main() -> None:
         wav_path = Path(tmp.name)
 
     try:
-        record_to_wav(wav_path, args.duration, args.speaker)
+        record_to_wav(
+            wav_path,
+            args.duration,
+            args.speaker,
+            stop_marker=args.stop_marker.resolve() if args.stop_marker else None,
+        )
         wav_to_mp3(wav_path, out_mp3)
         size_kb = out_mp3.stat().st_size / 1024
         print(f"Saved: {out_mp3} ({size_kb:.1f} KB)", file=sys.stderr)

@@ -15,10 +15,14 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MOVIE2TEXT_DIR = ROOT_DIR / "movie2text"
 MOVIE2SCREEN_DIR = ROOT_DIR / "movie2screen_shots"
-DEFAULT_MOVIE2TEXT_PYTHON = MOVIE2TEXT_DIR / "venv" / "Scripts" / "python.exe"
 DEFAULT_NODE = "node"
 DEFAULT_MODEL = "large-v3"
 DEFAULT_LANGUAGE = "ja"
+
+# Windows: NTSTATUS STATUS_CONTROL_C_EXIT — sending CTRL_C_EVENT to record_loopback_to_mp3.py
+# often yields this code even after WAV→MP3 completed successfully.
+_WINDOWS_STATUS_CONTROL_C_EXIT_U = 3221225786  # 0xC000013A
+_WINDOWS_STATUS_CONTROL_C_EXIT_S = -1073741510  # same as unsigned, as signed int32
 
 
 def parse_args() -> argparse.Namespace:
@@ -45,8 +49,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--language", default=DEFAULT_LANGUAGE, help="Language code for transcription.")
     parser.add_argument(
         "--movie2text-python",
-        default=str(DEFAULT_MOVIE2TEXT_PYTHON),
-        help="Python executable used for movie2text commands.",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Python for recording/transcription (default: movie2text/.venv, movie2text/venv, "
+            "else the interpreter running this script)."
+        ),
     )
     parser.add_argument("--node", default=DEFAULT_NODE, help="Node.js executable for movie2screen_shots.")
     parser.add_argument(
@@ -67,9 +75,35 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def resolve_movie2text_python(explicit: str | None) -> tuple[Path, bool]:
+    """Returns (python_exe, used_sys_executable_fallback)."""
+    if explicit:
+        return Path(explicit).expanduser().resolve(), False
+    for candidate in (
+        MOVIE2TEXT_DIR / ".venv" / "Scripts" / "python.exe",
+        MOVIE2TEXT_DIR / "venv" / "Scripts" / "python.exe",
+    ):
+        if candidate.is_file():
+            return candidate.resolve(), False
+    return Path(sys.executable).resolve(), True
+
+
+def _is_windows_control_c_exit(code: int | None) -> bool:
+    if code is None:
+        return False
+    return code in (_WINDOWS_STATUS_CONTROL_C_EXIT_U, _WINDOWS_STATUS_CONTROL_C_EXIT_S)
+
+
 def main() -> int:
     args = parse_args()
-    movie2text_python = Path(args.movie2text_python).resolve()
+    movie2text_python, movie2text_used_sys_fallback = resolve_movie2text_python(args.movie2text_python)
+    if args.movie2text_python is None and movie2text_used_sys_fallback:
+        print(
+            "[run_bundle] movie2text/.venv も movie2text/venv も見つからないため、"
+            f"このスクリプトと同じ Python を使います: {movie2text_python}",
+            file=sys.stderr,
+            flush=True,
+        )
     session_root = Path(args.session_root).resolve()
     zip_out = resolve_zip_path(args.zip_out)
 
@@ -88,6 +122,7 @@ def main() -> int:
     audio_mp3 = audio_dir / "recording.mp3"
     transcript_txt = transcript_dir / "transcript.txt"
     transcript_srt = transcript_dir / "transcript.srt"
+    recording_stop_marker = session_dir / "recording_stop.marker"
 
     node_stdout_path = logs_dir / "node.stdout.log"
     node_stderr_path = logs_dir / "node.stderr.log"
@@ -97,8 +132,9 @@ def main() -> int:
     transcribe_stderr_path = logs_dir / "transcribe.stderr.log"
 
     started_at = datetime.now().astimezone()
+    recording_stop_marker.unlink(missing_ok=True)
     node_command = build_node_command(args, screens_dir)
-    record_command = build_record_command(movie2text_python, args, audio_mp3)
+    record_command = build_record_command(movie2text_python, args, audio_mp3, recording_stop_marker)
 
     print(f"Session: {session_dir}")
     print(f"URL: {args.url}")
@@ -134,8 +170,19 @@ def main() -> int:
         )
 
         node_return_code = node_process.wait()
-        record_stop_method = stop_recording_process(record_process)
-        record_return_code = record_process.wait()
+        # 録音は Ctrl+C 相当だと WAV→MP3 前に落ちることがあるため、マーカーファイルで正常終了させる
+        recording_stop_marker.touch()
+        record_stop_method = "stop_marker"
+        try:
+            record_return_code = record_process.wait(timeout=300)
+        except subprocess.TimeoutExpired:
+            record_stop_method = stop_recording_process(record_process)
+            try:
+                record_return_code = record_process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                record_return_code = record_process.poll()
+                if record_return_code is None:
+                    record_return_code = -1
 
         if node_return_code != 0:
             raise RuntimeError(
@@ -143,7 +190,8 @@ def main() -> int:
                 f"See {node_stderr_path}."
             )
 
-        if record_return_code != 0:
+        recording_ok = record_return_code == 0 or _is_windows_control_c_exit(record_return_code)
+        if not recording_ok:
             raise RuntimeError(
                 f"movie2text recording exited with code {record_return_code}. "
                 f"See {record_stderr_path}."
@@ -167,8 +215,11 @@ def main() -> int:
         record_stdout.close()
         record_stderr.close()
 
-    if not audio_mp3.is_file():
-        raise FileNotFoundError(f"Recorded MP3 was not created: {audio_mp3}")
+    if not audio_mp3.is_file() or audio_mp3.stat().st_size == 0:
+        hint = ""
+        if _is_windows_control_c_exit(record_return_code):
+            hint = " (録音は Ctrl+C 相当で止めています。MP3 が無い場合はループバックデバイスや FFmpeg を確認してください。)"
+        raise FileNotFoundError(f"Recorded MP3 was not created or is empty: {audio_mp3}{hint}")
 
     transcribe_command = build_transcribe_command(
         movie2text_python,
@@ -270,12 +321,19 @@ def build_node_command(args: argparse.Namespace, screens_dir: Path) -> list[str]
     return command
 
 
-def build_record_command(movie2text_python: Path, args: argparse.Namespace, audio_mp3: Path) -> list[str]:
+def build_record_command(
+    movie2text_python: Path,
+    args: argparse.Namespace,
+    audio_mp3: Path,
+    stop_marker: Path,
+) -> list[str]:
     command = [
         str(movie2text_python),
         str(MOVIE2TEXT_DIR / "record_loopback_to_mp3.py"),
         "-o",
         str(audio_mp3),
+        "--stop-marker",
+        str(stop_marker.resolve()),
     ]
     if args.speaker:
         command.extend(["--speaker", args.speaker])
