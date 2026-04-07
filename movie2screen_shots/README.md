@@ -64,7 +64,7 @@ node .\src\cli.js "https://www.instagram.com/reel/REEL_ID"
 
 - `--out`: 保存先ルート（既定: `.\captures`）
 - `--interval`: 定期保存の最小間隔（秒、既定: `5`）
-- `--diff-threshold`: シーン変化判定の閾値（既定: `18`）
+- `--diff-threshold`: シーン変化判定の閾値（既定: `18`）。RGB 16 ビンの正規化ヒストグラムについて、チャンネルごとの L1 距離を足した値を 0〜100 に正規化したスコアと比較する（手持ちブレに強い）。大きいほど鈍感。
 - `--poll-ms`: 監視間隔（ミリ秒、既定: `400`）
 - `--profile-dir`: 自動化用 Chrome user data dir
 - `--profile-name`: 使用するプロフィール名
