@@ -8,6 +8,10 @@ const VIDEO_READY_TIMEOUT_MS = 45000;
 const PROGRESS_STALL_TIMEOUT_MS = 8000;
 const PROGRESS_EPSILON_SEC = 0.2;
 
+/** Per-channel RGB histogram bins (16 each); normalized so each channel sums to 1. */
+const HIST_BINS = 16;
+const HIST_BIN_WIDTH = 256 / HIST_BINS;
+
 async function runCapture({ url, site, options, profile, runDir, chromePath }) {
   const context = await chromium.launchPersistentContext(profile.userDataDir, {
     executablePath: chromePath,
@@ -47,6 +51,7 @@ async function runCapture({ url, site, options, profile, runDir, chromePath }) {
       captureConfig: {
         intervalSec: options.interval,
         diffThreshold: options.diffThreshold,
+        sceneChangeMetric: 'rgb_histogram_l1',
         pollMs: options.pollMs,
         profileDir: options.profileDir,
         profileName: profile.profileName,
@@ -285,10 +290,10 @@ async function monitorAndCapture({ page, site, options, runDir, screenshots }) {
   let lastProgressAtMs = Date.now();
   let lastVideoTimeSec = 0;
   const startedAtMs = Date.now();
-  let previousSample = null;
+  let previousHistogram = null;
 
   while (true) {
-    const snapshot = await sampleVideoFrame(page, site, previousSample);
+    const snapshot = await sampleVideoFrame(page, site, previousHistogram);
 
     if (!snapshot.found) {
       throw new Error('Video element disappeared before capture completed.');
@@ -329,7 +334,7 @@ async function monitorAndCapture({ page, site, options, runDir, screenshots }) {
       lastSavedAtMs = nowMs;
     }
 
-    previousSample = snapshot.sample;
+    previousHistogram = snapshot.histogram;
 
     if (snapshot.ended) {
       return { stoppedReason: 'video_ended' };
@@ -347,9 +352,9 @@ async function monitorAndCapture({ page, site, options, runDir, screenshots }) {
   }
 }
 
-async function sampleVideoFrame(page, site, previousSample) {
+async function sampleVideoFrame(page, site, previousHistogram) {
   return page.evaluate(
-    ({ siteName, lastSample }) => {
+    ({ siteName, lastHistogram, binCount, binWidth }) => {
       const selectors = siteName === 'youtube'
         ? ['video.html5-main-video', 'video']
         : ['main video', 'article video', 'video'];
@@ -385,18 +390,41 @@ async function sampleVideoFrame(page, site, previousSample) {
       const context = canvas.getContext('2d', { willReadFrequently: true });
       context.drawImage(video, 0, 0, sampleWidth, sampleHeight);
       const imageData = context.getImageData(0, 0, sampleWidth, sampleHeight).data;
-      const sample = Array.from(imageData);
+      const pixelCount = sampleWidth * sampleHeight;
+      const histSize = binCount * 3;
+      const histogram = new Array(histSize).fill(0);
+
+      for (let index = 0; index < imageData.length; index += 4) {
+        const r = imageData[index];
+        const g = imageData[index + 1];
+        const b = imageData[index + 2];
+        const rBin = Math.min(binCount - 1, Math.floor(r / binWidth));
+        const gBin = Math.min(binCount - 1, Math.floor(g / binWidth));
+        const bBin = Math.min(binCount - 1, Math.floor(b / binWidth));
+        histogram[rBin] += 1;
+        histogram[binCount + gBin] += 1;
+        histogram[binCount * 2 + bBin] += 1;
+      }
+
+      for (let channel = 0; channel < 3; channel += 1) {
+        const offset = channel * binCount;
+        for (let b = 0; b < binCount; b += 1) {
+          histogram[offset + b] /= pixelCount;
+        }
+      }
 
       let diffScore = 0;
-      if (Array.isArray(lastSample) && lastSample.length === sample.length) {
-        let total = 0;
-        for (let index = 0; index < sample.length; index += 4) {
-          total += Math.abs(sample[index] - lastSample[index]);
-          total += Math.abs(sample[index + 1] - lastSample[index + 1]);
-          total += Math.abs(sample[index + 2] - lastSample[index + 2]);
+      if (Array.isArray(lastHistogram) && lastHistogram.length === histSize) {
+        let l1R = 0;
+        let l1G = 0;
+        let l1B = 0;
+        for (let b = 0; b < binCount; b += 1) {
+          l1R += Math.abs(histogram[b] - lastHistogram[b]);
+          l1G += Math.abs(histogram[binCount + b] - lastHistogram[binCount + b]);
+          l1B += Math.abs(histogram[binCount * 2 + b] - lastHistogram[binCount * 2 + b]);
         }
 
-        diffScore = total / (sampleWidth * sampleHeight * 3);
+        diffScore = ((l1R + l1G + l1B) / 6) * 100;
       }
 
       return {
@@ -405,7 +433,7 @@ async function sampleVideoFrame(page, site, previousSample) {
         paused: video.paused,
         videoTimeSec: video.currentTime || 0,
         diffScore,
-        sample,
+        histogram: Array.from(histogram),
         boundingBox: {
           x: Math.max(0, rect.x),
           y: Math.max(0, rect.y),
@@ -414,7 +442,12 @@ async function sampleVideoFrame(page, site, previousSample) {
         }
       };
     },
-    { siteName: site, lastSample: previousSample }
+    {
+      siteName: site,
+      lastHistogram: previousHistogram,
+      binCount: HIST_BINS,
+      binWidth: HIST_BIN_WIDTH
+    }
   );
 }
 

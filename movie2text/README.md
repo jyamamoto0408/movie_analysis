@@ -76,7 +76,7 @@ python record_loopback_to_mp3.py -d 60 -O C:\work\recordings
 python record_loopback_to_mp3.py
 
 # 録音後に文字起こし（large-v3 / 日本語）
-python record_loopback_to_mp3.py -d 120 -o out.mp3 --transcribe
+python record_loopback_to_mp3.py --transcribe
 ```
 
 `-o` に **絶対パス** を書いた場合はそのパスに保存し、`-O` は無視されます。

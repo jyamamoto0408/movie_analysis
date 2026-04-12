@@ -9,7 +9,7 @@ function parseArgs(argv) {
     out: resolveEnvPath('MOVIE2SCREEN_OUT') || path.resolve(process.cwd(), 'captures'),
     runDir: null,
     interval: resolveEnvNumber('MOVIE2SCREEN_INTERVAL', 5),
-    diffThreshold: resolveEnvNumber('MOVIE2SCREEN_DIFF_THRESHOLD', 40),
+    diffThreshold: resolveEnvNumber('MOVIE2SCREEN_DIFF_THRESHOLD', 18),
     pollMs: resolveEnvInteger('MOVIE2SCREEN_POLL_MS', 400),
     profileDir: resolveEnvPath('MOVIE2SCREEN_PROFILE_DIR'),
     profileName: resolveEnvString('MOVIE2SCREEN_PROFILE_NAME'),
@@ -331,6 +331,7 @@ function buildIndexDocument({ url, site, startedAt, options, screenshots, stoppe
     captureConfig: {
       intervalSec: options.interval,
       diffThreshold: options.diffThreshold,
+      sceneChangeMetric: 'rgb_histogram_l1',
       pollMs: options.pollMs,
       profileDir: options.profileDir,
       maxDurationSec: options.maxDuration
