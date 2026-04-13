@@ -37,6 +37,9 @@ Thumbs.db
 ehthumbs.db
 *.log
 
+# --- instagram_scout ---
+instagram_scout/analyzed.json
+
 # Playwright（将来のレポート用）
 **/test-results/
 **/playwright-report/
