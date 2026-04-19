@@ -1,5 +1,5 @@
 """
-Record system/loopback audio and export MP3.
+Record system/loopback audio and save as WAV (default) or MP3 (--mp3).
 """
 
 from __future__ import annotations
@@ -19,14 +19,14 @@ import pyaudiowpatch as pyaudio
 from transcription import DEFAULT_LANGUAGE, DEFAULT_MODEL, transcribe_file
 
 
-def resolve_output_mp3_path(output: Path | None, output_dir: Path | None) -> Path:
-    """Default path: ./output/YYMMDDHHmmSS.mp3 when -o is omitted."""
+def resolve_output_path(output: Path | None, output_dir: Path | None, ext: str) -> Path:
+    """Default path: ./output/YYMMDDHHmmSS<ext> when -o is omitted."""
     base = output_dir.resolve() if output_dir is not None else (Path.cwd() / "output").resolve()
     base.mkdir(parents=True, exist_ok=True)
 
     if output is None:
         stamp = datetime.now().strftime("%y%m%d%H%M%S")
-        return (base / f"{stamp}.mp3").resolve()
+        return (base / f"{stamp}{ext}").resolve()
 
     out = Path(output)
     if out.is_absolute():
@@ -142,14 +142,18 @@ def record_to_wav(
                             print("Stopped (stop marker).", file=sys.stderr, flush=True)
                             break
                 except KeyboardInterrupt:
-                    print("Stopped.", file=sys.stderr)
+                    print("\n停止しました。", file=sys.stderr, flush=True)
         finally:
-            stream.stop_stream()
-            stream.close()
+            try:
+                stream.stop_stream()
+                stream.close()
+            except OSError:
+                pass  # stream already closed/broken after device error
 
         if not frames:
             raise RuntimeError("No recorded audio frames.")
 
+        print("WAVファイルに保存中...", file=sys.stderr, flush=True)
         with wave.open(str(wav_path), "wb") as wf:
             wf.setnchannels(channels)
             wf.setsampwidth(sample_width)
@@ -161,6 +165,7 @@ def record_to_wav(
 
 def wav_to_mp3(wav_path: Path, mp3_path: Path) -> None:
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
+    print("MP3に変換中...", file=sys.stderr, flush=True)
     cmd = ["ffmpeg", "-y", "-i", str(wav_path), "-c:a", "libmp3lame", "-q:a", "2", str(mp3_path)]
     try:
         subprocess.run(cmd, check=True, capture_output=True, text=True)
@@ -171,13 +176,15 @@ def wav_to_mp3(wav_path: Path, mp3_path: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Loopback recording to MP3 (optional transcription)")
+    parser = argparse.ArgumentParser(
+        description="Loopback recording to WAV (default) or MP3 (--mp3), with optional transcription"
+    )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
         default=None,
-        help="Output MP3 filename/path (default: YYMMDDHHmmSS.mp3 in ./output)",
+        help="Output filename/path (default: YYMMDDHHmmSS.wav in ./output)",
     )
     parser.add_argument(
         "-O",
@@ -190,6 +197,11 @@ def main() -> None:
     parser.add_argument("--speaker", type=str, default=None, help="Loopback device name (partial match)")
     parser.add_argument("--list-devices", action="store_true", help="List loopback devices and exit")
     parser.add_argument("--transcribe", action="store_true", help="Transcribe after recording")
+    parser.add_argument(
+        "--mp3",
+        action="store_true",
+        help="Convert recording to MP3 instead of saving as WAV (requires ffmpeg)",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Whisper model (default: {DEFAULT_MODEL})")
     parser.add_argument("--language", default=DEFAULT_LANGUAGE, help=f"Language code (default: {DEFAULT_LANGUAGE})")
     parser.add_argument(
@@ -205,8 +217,11 @@ def main() -> None:
         _list_recording_targets()
         return
 
-    _require_ffmpeg()
-    out_mp3 = resolve_output_mp3_path(args.output, args.output_dir)
+    if args.mp3:
+        _require_ffmpeg()
+
+    ext = ".mp3" if args.mp3 else ".wav"
+    out_path = resolve_output_path(args.output, args.output_dir, ext)
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         wav_path = Path(tmp.name)
@@ -218,24 +233,28 @@ def main() -> None:
             args.speaker,
             stop_marker=args.stop_marker.resolve() if args.stop_marker else None,
         )
-        wav_to_mp3(wav_path, out_mp3)
-        size_kb = out_mp3.stat().st_size / 1024
-        print(f"Saved: {out_mp3} ({size_kb:.1f} KB)", file=sys.stderr)
+
+        if args.mp3:
+            wav_to_mp3(wav_path, out_path)
+        else:
+            shutil.move(str(wav_path), str(out_path))
+
+        size_kb = out_path.stat().st_size / 1024
+        print(f"保存完了: {out_path} ({size_kb:.1f} KB)", file=sys.stderr)
     finally:
-        wav_path.unlink(missing_ok=True)
+        wav_path.unlink(missing_ok=True)  # temp WAV cleanup (no-op if already moved)
 
     if args.transcribe:
-        stem = out_mp3.with_suffix("")
+        stem = out_path.with_suffix("")
         transcribe_file(
-            out_mp3,
+            out_path,
             txt_path=Path(f"{stem}.txt"),
             srt_path=Path(f"{stem}.srt"),
             model_size=args.model,
             language=args.language,
         )
-        print(f"Transcription complete: {stem}.txt / {stem}.srt", file=sys.stderr)
+        print(f"文字起こし完了: {stem}.txt / {stem}.srt", file=sys.stderr)
 
 
 if __name__ == "__main__":
     main()
-

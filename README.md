@@ -7,7 +7,7 @@ YouTube / Instagram の動画 URL に対し、**スクリーンショット取�
 | ディレクトリ | 役割 |
 |-------------|------|
 | [movie2screen_shots/](movie2screen_shots/) | Playwright + Chrome で動画を開き、シーン変化・間隔に応じて PNG と `index.json` を保存 |
-| [movie2text/](movie2text/) | WASAPI ループバックで録音し MP3 化。任意で faster-whisper による txt / srt 出力 |
+| [movie2text/](movie2text/) | WASAPI ループバックで録音し WAV 保存（`--mp3` で MP3 変換も可）。任意で faster-whisper による txt / srt 出力 |
 | [movie_bundle/](movie_bundle/) | 上記を並列実行し、終了後に文字起こしと ZIP（`manifest.json` 同梱）を生成 |
 
 詳細なオプション・トラブルシュートは各サブディレクトリの README を参照してください。
@@ -18,7 +18,7 @@ YouTube / Instagram の動画 URL に対し、**スクリーンショット取�
 ## 前提（Windows 想定）
 
 - **Python 3.10+**（movie2text は **venv** を使用）
-- **FFmpeg**（PATH に `ffmpeg` が通っていること）
+- **FFmpeg**（`--mp3` オプション使用時のみ必要。PATH に `ffmpeg` が通っていること）
 - **Node.js**（movie2screen_shots は 24 系推奨。nvm 利用可）
 - **Google Chrome**（既定パス `C:\Program Files\Google\Chrome\Application\chrome.exe`）
 
@@ -74,7 +74,7 @@ python .\movie_bundle\run_bundle.py "https://www.youtube.com/watch?v=VIDEO_ID"
 主なオプション:
 
 - `--max-duration 0` … 既定。動画終了・再生停滞検知でスクショ側が止まるまで（安全策で秒数を指定も可）
-- `--include-mp3` … ZIP に録音 MP3 も同梱（既定はテキスト＋画像中心）
+- `--include-audio` … ZIP に録音 WAV も同梱（既定はテキスト＋画像中心）
 - `--node` … `node` が PATH にない場合は `C:\nvm4w\nodejs\node.exe` などを指定
 
 成果物の目安:

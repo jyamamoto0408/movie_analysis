@@ -20,7 +20,7 @@ DEFAULT_MODEL = "large-v3"
 DEFAULT_LANGUAGE = "ja"
 
 # Windows: NTSTATUS STATUS_CONTROL_C_EXIT — sending CTRL_C_EVENT to record_loopback_to_mp3.py
-# often yields this code even after WAV→MP3 completed successfully.
+# often yields this code even after WAV save completed successfully.
 _WINDOWS_STATUS_CONTROL_C_EXIT_U = 3221225786  # 0xC000013A
 _WINDOWS_STATUS_CONTROL_C_EXIT_S = -1073741510  # same as unsigned, as signed int32
 
@@ -68,9 +68,9 @@ def parse_args() -> argparse.Namespace:
         help="Output ZIP file path. Default: movie_bundle/out/bundle-<timestamp>.zip",
     )
     parser.add_argument(
-        "--include-mp3",
+        "--include-audio",
         action="store_true",
-        help="Include the recorded MP3 in the generated ZIP.",
+        help="Include the recorded audio (WAV) in the generated ZIP.",
     )
     return parser.parse_args()
 
@@ -119,7 +119,7 @@ def main() -> int:
     for directory in (screens_dir, audio_dir, transcript_dir, logs_dir, zip_out.parent):
         directory.mkdir(parents=True, exist_ok=True)
 
-    audio_mp3 = audio_dir / "recording.mp3"
+    audio_wav = audio_dir / "recording.wav"
     transcript_txt = transcript_dir / "transcript.txt"
     transcript_srt = transcript_dir / "transcript.srt"
     recording_stop_marker = session_dir / "recording_stop.marker"
@@ -134,12 +134,12 @@ def main() -> int:
     started_at = datetime.now().astimezone()
     recording_stop_marker.unlink(missing_ok=True)
     node_command = build_node_command(args, screens_dir)
-    record_command = build_record_command(movie2text_python, args, audio_mp3, recording_stop_marker)
+    record_command = build_record_command(movie2text_python, args, audio_wav, recording_stop_marker)
 
     print(f"Session: {session_dir}")
     print(f"URL: {args.url}")
     print(f"Screenshots: {screens_dir}")
-    print(f"Audio: {audio_mp3}")
+    print(f"Audio: {audio_wav}")
     print(f"ZIP: {zip_out}")
 
     node_stdout = node_stdout_path.open("w", encoding="utf-8")
@@ -170,7 +170,7 @@ def main() -> int:
         )
 
         node_return_code = node_process.wait()
-        # 録音は Ctrl+C 相当だと WAV→MP3 前に落ちることがあるため、マーカーファイルで正常終了させる
+        # マーカーファイルで録音プロセスを正常終了させる
         recording_stop_marker.touch()
         record_stop_method = "stop_marker"
         try:
@@ -215,15 +215,15 @@ def main() -> int:
         record_stdout.close()
         record_stderr.close()
 
-    if not audio_mp3.is_file() or audio_mp3.stat().st_size == 0:
+    if not audio_wav.is_file() or audio_wav.stat().st_size == 0:
         hint = ""
         if _is_windows_control_c_exit(record_return_code):
-            hint = " (録音は Ctrl+C 相当で止めています。MP3 が無い場合はループバックデバイスや FFmpeg を確認してください。)"
-        raise FileNotFoundError(f"Recorded MP3 was not created or is empty: {audio_mp3}{hint}")
+            hint = " (録音は Ctrl+C 相当で止めています。WAV が無い場合はループバックデバイスを確認してください。)"
+        raise FileNotFoundError(f"Recorded WAV was not created or is empty: {audio_wav}{hint}")
 
     transcribe_command = build_transcribe_command(
         movie2text_python,
-        audio_mp3,
+        audio_wav,
         transcript_txt,
         transcript_srt,
         args.whisper_model,
@@ -258,7 +258,7 @@ def main() -> int:
         session_dir=session_dir,
         zip_out=zip_out,
         screenshot_index=screenshot_index,
-        audio_mp3=audio_mp3,
+        audio_wav=audio_wav,
         transcript_txt=transcript_txt,
         transcript_srt=transcript_srt,
         started_at=started_at,
@@ -273,8 +273,8 @@ def main() -> int:
         index_path=index_path,
         transcript_txt=transcript_txt,
         transcript_srt=transcript_srt,
-        audio_mp3=audio_mp3,
-        include_mp3=args.include_mp3,
+        audio_wav=audio_wav,
+        include_audio=args.include_audio,
     )
 
     print("Bundle complete.")
@@ -324,14 +324,14 @@ def build_node_command(args: argparse.Namespace, screens_dir: Path) -> list[str]
 def build_record_command(
     movie2text_python: Path,
     args: argparse.Namespace,
-    audio_mp3: Path,
+    audio_wav: Path,
     stop_marker: Path,
 ) -> list[str]:
     command = [
         str(movie2text_python),
         str(MOVIE2TEXT_DIR / "record_loopback_to_mp3.py"),
         "-o",
-        str(audio_mp3),
+        str(audio_wav),
         "--stop-marker",
         str(stop_marker.resolve()),
     ]
@@ -342,7 +342,7 @@ def build_record_command(
 
 def build_transcribe_command(
     movie2text_python: Path,
-    audio_mp3: Path,
+    audio_wav: Path,
     transcript_txt: Path,
     transcript_srt: Path,
     model: str,
@@ -366,7 +366,7 @@ def build_transcribe_command(
         "-c",
         script,
         str(MOVIE2TEXT_DIR),
-        str(audio_mp3),
+        str(audio_wav),
         str(transcript_txt),
         str(transcript_srt),
         model,
@@ -436,7 +436,7 @@ def build_manifest(
     session_dir: Path,
     zip_out: Path,
     screenshot_index: dict,
-    audio_mp3: Path,
+    audio_wav: Path,
     transcript_txt: Path,
     transcript_srt: Path,
     started_at: datetime,
@@ -467,7 +467,7 @@ def build_manifest(
             "indexJson": "screenshots/index.json",
             "transcriptTxt": "transcript/transcript.txt",
             "transcriptSrt": "transcript/transcript.srt",
-            "audioMp3": "audio/recording.mp3" if args.include_mp3 else None,
+            "audioWav": "audio/recording.wav" if args.include_audio else None,
         },
         "summary": {
             "firstScreenshot": screenshots[0]["file"] if screenshots else None,
@@ -490,8 +490,8 @@ def create_zip(
     index_path: Path,
     transcript_txt: Path,
     transcript_srt: Path,
-    audio_mp3: Path,
-    include_mp3: bool,
+    audio_wav: Path,
+    include_audio: bool,
 ) -> None:
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
@@ -503,8 +503,8 @@ def create_zip(
         archive.write(transcript_txt, arcname="transcript/transcript.txt")
         archive.write(transcript_srt, arcname="transcript/transcript.srt")
 
-        if include_mp3:
-            archive.write(audio_mp3, arcname="audio/recording.mp3")
+        if include_audio:
+            archive.write(audio_wav, arcname="audio/recording.wav")
 
 
 def format_number(value: float | int) -> str:
