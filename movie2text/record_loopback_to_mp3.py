@@ -18,6 +18,8 @@ import pyaudiowpatch as pyaudio
 
 from transcription import DEFAULT_LANGUAGE, DEFAULT_MODEL, transcribe_file
 
+FRAMES_PER_BUFFER = 1024
+
 
 def resolve_output_path(output: Path | None, output_dir: Path | None, ext: str) -> Path:
     """Default path: ./output/YYMMDDHHmmSS<ext> when -o is omitted."""
@@ -117,32 +119,53 @@ def record_to_wav(
             else:
                 print("Recording... stop with Ctrl+C", file=sys.stderr, flush=True)
 
-        frames: list[bytes] = []
+        recorded_blocks = 0
         stream = p.open(
             format=pyaudio.paInt16,
             channels=channels,
             rate=rate,
             input=True,
             input_device_index=device["index"],
-            frames_per_buffer=1024,
+            frames_per_buffer=FRAMES_PER_BUFFER,
         )
         try:
-            if duration_sec is not None:
-                total_frames = int(rate / 1024 * duration_sec)
-                for _ in range(total_frames):
-                    frames.append(stream.read(1024, exception_on_overflow=False))
-                    if stop_marker is not None and stop_marker.is_file():
-                        print("Stopped (stop marker).", file=sys.stderr, flush=True)
-                        break
-            else:
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(channels)
+                wf.setsampwidth(sample_width)
+                wf.setframerate(rate)
+
                 try:
-                    while True:
-                        frames.append(stream.read(1024, exception_on_overflow=False))
-                        if stop_marker is not None and stop_marker.is_file():
-                            print("Stopped (stop marker).", file=sys.stderr, flush=True)
-                            break
+                    if duration_sec is not None:
+                        total_blocks = int(rate / FRAMES_PER_BUFFER * duration_sec)
+                        for _ in range(total_blocks):
+                            data = stream.read(FRAMES_PER_BUFFER, exception_on_overflow=False)
+                            wf.writeframes(data)
+                            recorded_blocks += 1
+                            if stop_marker is not None and stop_marker.is_file():
+                                print(
+                                    "Stop marker detected. Stopping recording and finalizing WAV.",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
+                    else:
+                        while True:
+                            data = stream.read(FRAMES_PER_BUFFER, exception_on_overflow=False)
+                            wf.writeframes(data)
+                            recorded_blocks += 1
+                            if stop_marker is not None and stop_marker.is_file():
+                                print(
+                                    "Stop marker detected. Stopping recording and finalizing WAV.",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
                 except KeyboardInterrupt:
-                    print("\n停止しました。", file=sys.stderr, flush=True)
+                    print(
+                        "\nCtrl+C received. Stopping recording and finalizing WAV.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         finally:
             try:
                 stream.stop_stream()
@@ -150,15 +173,10 @@ def record_to_wav(
             except OSError:
                 pass  # stream already closed/broken after device error
 
-        if not frames:
+        if recorded_blocks == 0:
             raise RuntimeError("No recorded audio frames.")
 
-        print("WAVファイルに保存中...", file=sys.stderr, flush=True)
-        with wave.open(str(wav_path), "wb") as wf:
-            wf.setnchannels(channels)
-            wf.setsampwidth(sample_width)
-            wf.setframerate(rate)
-            wf.writeframes(b"".join(frames))
+        print("WAV finalized.", file=sys.stderr, flush=True)
     finally:
         p.terminate()
 

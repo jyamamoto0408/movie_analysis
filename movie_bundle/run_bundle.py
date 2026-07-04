@@ -150,6 +150,7 @@ def main() -> int:
     node_process: subprocess.Popen[str] | None = None
     record_process: subprocess.Popen[str] | None = None
     record_stop_method = "not_started"
+    record_return_code: int | None = None
 
     try:
         node_process = subprocess.Popen(
@@ -171,18 +172,11 @@ def main() -> int:
 
         node_return_code = node_process.wait()
         # マーカーファイルで録音プロセスを正常終了させる
-        recording_stop_marker.touch()
-        record_stop_method = "stop_marker"
-        try:
-            record_return_code = record_process.wait(timeout=300)
-        except subprocess.TimeoutExpired:
-            record_stop_method = stop_recording_process(record_process)
-            try:
-                record_return_code = record_process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                record_return_code = record_process.poll()
-                if record_return_code is None:
-                    record_return_code = -1
+        record_return_code, record_stop_method = wait_for_recording_exit(
+            record_process,
+            recording_stop_marker=recording_stop_marker,
+            marker_stop_method="stop_marker",
+        )
 
         if node_return_code != 0:
             raise RuntimeError(
@@ -197,6 +191,26 @@ def main() -> int:
                 f"See {record_stderr_path}."
             )
 
+    except KeyboardInterrupt:
+        print("[run_bundle] Ctrl+C received. Stopping processes...", file=sys.stderr, flush=True)
+        if node_process and node_process.poll() is None:
+            node_process.terminate()
+            try:
+                node_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                node_process.kill()
+                node_process.wait(timeout=10)
+
+        if record_process and record_process.poll() is None:
+            record_return_code, record_stop_method = wait_for_recording_exit(
+                record_process,
+                recording_stop_marker=recording_stop_marker,
+                marker_stop_method="keyboard_interrupt_stop_marker",
+            )
+            if record_return_code is None:
+                force_stop_process(record_process)
+
+        raise
     except Exception:
         if node_process and node_process.poll() is None:
             node_process.terminate()
@@ -417,6 +431,26 @@ def stop_recording_process(process: subprocess.Popen[str]) -> str:
             process.kill()
             process.wait(timeout=10)
             return "kill"
+
+
+def wait_for_recording_exit(
+    process: subprocess.Popen[str],
+    *,
+    recording_stop_marker: Path,
+    marker_stop_method: str,
+) -> tuple[int | None, str]:
+    if process.poll() is not None:
+        return process.returncode, "already_exited"
+
+    recording_stop_marker.touch()
+    try:
+        return process.wait(timeout=300), marker_stop_method
+    except subprocess.TimeoutExpired:
+        stop_method = stop_recording_process(process)
+        try:
+            return process.wait(timeout=30), stop_method
+        except subprocess.TimeoutExpired:
+            return process.poll(), stop_method
 
 
 def force_stop_process(process: subprocess.Popen[str]) -> None:

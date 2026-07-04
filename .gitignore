@@ -43,3 +43,13 @@ instagram_scout/analyzed.json
 # Playwright（将来のレポート用）
 **/test-results/
 **/playwright-report/
+
+# --- その他 ---
+docs/
+
+# meeting2text
+meeting2text/output/
+meeting2text/output/*.mp3
+meeting2text/output/*.wav
+meeting2text/output/*.txt
+meeting2text/output/*.srt
