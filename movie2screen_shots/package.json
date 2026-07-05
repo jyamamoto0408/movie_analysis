@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node ./src/cli.js",
     "profile:open": "node ./src/open-profile.js",
-    "test": "node ./test/utils.test.js"
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "playwright": "^1.54.2"

@@ -331,7 +331,7 @@ function buildIndexDocument({ url, site, startedAt, options, screenshots, stoppe
     captureConfig: {
       intervalSec: options.interval,
       diffThreshold: options.diffThreshold,
-      sceneChangeMetric: 'rgb_histogram_l1',
+      sceneChangeMetric: 'block_rgb_histogram_l1_adaptive',
       pollMs: options.pollMs,
       profileDir: options.profileDir,
       maxDurationSec: options.maxDuration

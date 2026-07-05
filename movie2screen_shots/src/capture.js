@@ -3,14 +3,29 @@
 const fs = require('fs/promises');
 const path = require('path');
 const { chromium } = require('playwright');
+const { computeBlockDiffScore, isSceneChange, BLOCK_DIFF_THRESHOLD } = require('./scene-detect');
 
 const VIDEO_READY_TIMEOUT_MS = 45000;
 const PROGRESS_STALL_TIMEOUT_MS = 8000;
 const PROGRESS_EPSILON_SEC = 0.2;
 
-/** Per-channel RGB histogram bins (16 each); normalized so each channel sums to 1. */
-const HIST_BINS = 16;
+/** Per-channel RGB histogram bins (8 each) computed per block; normalized so each channel sums to 1. */
+const HIST_BINS = 8;
 const HIST_BIN_WIDTH = 256 / HIST_BINS;
+
+/** Frame is split into GRID_COLS x GRID_ROWS blocks for spatially-localized histogram comparison. */
+const GRID_COLS = 3;
+const GRID_ROWS = 4;
+const BLOCK_COUNT = GRID_COLS * GRID_ROWS;
+
+/** Adaptive threshold: scene-change score must reach max(absoluteFloor, ADAPTIVE_K * recent median). */
+const ADAPTIVE_K = 3;
+
+/** Sliding window of recent frame scores used to estimate the handheld-motion baseline (~2s at 400ms poll). */
+const SCORE_WINDOW_SEC = 2;
+
+/** Minimum time after a scene-change capture before another one can fire, to avoid multi-firing on transitions. */
+const COOLDOWN_SEC = 1;
 
 async function runCapture({ url, site, options, profile, runDir, chromePath }) {
   const context = await chromium.launchPersistentContext(profile.userDataDir, {
@@ -51,7 +66,7 @@ async function runCapture({ url, site, options, profile, runDir, chromePath }) {
       captureConfig: {
         intervalSec: options.interval,
         diffThreshold: options.diffThreshold,
-        sceneChangeMetric: 'rgb_histogram_l1',
+        sceneChangeMetric: 'block_rgb_histogram_l1_adaptive',
         pollMs: options.pollMs,
         profileDir: options.profileDir,
         profileName: profile.profileName,
@@ -287,13 +302,18 @@ async function waitForPlaybackStart(page, site) {
 async function monitorAndCapture({ page, site, options, runDir, screenshots }) {
   let captureCount = 0;
   let lastSavedAtMs = 0;
+  let lastSceneChangeAtMs = -Infinity;
   let lastProgressAtMs = Date.now();
   let lastVideoTimeSec = 0;
   const startedAtMs = Date.now();
-  let previousHistogram = null;
+  let previousBlockHistograms = null;
+
+  // Sliding window of recent frame scores, used to estimate the handheld-motion baseline for the adaptive threshold.
+  const scoreWindow = [];
+  const scoreWindowMaxLength = Math.max(1, Math.ceil((SCORE_WINDOW_SEC * 1000) / options.pollMs));
 
   while (true) {
-    const snapshot = await sampleVideoFrame(page, site, previousHistogram);
+    const snapshot = await sampleVideoFrame(page, site, previousBlockHistograms);
 
     if (!snapshot.found) {
       throw new Error('Video element disappeared before capture completed.');
@@ -311,12 +331,28 @@ async function monitorAndCapture({ page, site, options, runDir, screenshots }) {
     if (captureCount === 0) {
       reason = 'initial';
     } else {
+      const sceneChangeDetected = isSceneChange({
+        score: snapshot.diffScore,
+        recentScores: scoreWindow,
+        absoluteFloor: options.diffThreshold,
+        k: ADAPTIVE_K,
+        msSinceLastSceneChange: nowMs - lastSceneChangeAtMs,
+        cooldownMs: COOLDOWN_SEC * 1000
+      });
+
       const elapsedSinceSaveSec = (nowMs - lastSavedAtMs) / 1000;
-      if (snapshot.diffScore >= options.diffThreshold) {
+      if (sceneChangeDetected) {
         reason = 'scene_change';
       } else if (elapsedSinceSaveSec >= options.interval) {
         reason = 'interval';
       }
+    }
+
+    // The score window reflects the running baseline, so it is updated before the reason is decided
+    // for the *next* iteration but after this frame's own decision (comparisons must not include themselves).
+    scoreWindow.push(snapshot.diffScore);
+    if (scoreWindow.length > scoreWindowMaxLength) {
+      scoreWindow.shift();
     }
 
     if (reason) {
@@ -332,9 +368,13 @@ async function monitorAndCapture({ page, site, options, runDir, screenshots }) {
         capturedAt: new Date(nowMs).toISOString()
       });
       lastSavedAtMs = nowMs;
+
+      if (reason === 'scene_change') {
+        lastSceneChangeAtMs = nowMs;
+      }
     }
 
-    previousHistogram = snapshot.histogram;
+    previousBlockHistograms = snapshot.blockHistograms;
 
     if (snapshot.ended) {
       return { stoppedReason: 'video_ended' };
@@ -352,9 +392,9 @@ async function monitorAndCapture({ page, site, options, runDir, screenshots }) {
   }
 }
 
-async function sampleVideoFrame(page, site, previousHistogram) {
-  return page.evaluate(
-    ({ siteName, lastHistogram, binCount, binWidth }) => {
+async function sampleVideoFrame(page, site, previousBlockHistograms) {
+  const snapshot = await page.evaluate(
+    ({ siteName, binCount, binWidth, gridCols, gridRows }) => {
       const selectors = siteName === 'youtube'
         ? ['video.html5-main-video', 'video']
         : ['main video', 'article video', 'video'];
@@ -376,8 +416,10 @@ async function sampleVideoFrame(page, site, previousHistogram) {
       const width = Math.max(1, Math.floor(rect.width));
       const height = Math.max(1, Math.floor(rect.height));
 
-      const sampleWidth = Math.min(48, Math.max(8, Math.floor(width / 12)));
-      const sampleHeight = Math.min(27, Math.max(8, Math.floor(height / 12)));
+      // Sample at a fixed grid-friendly resolution (64x64) regardless of the video's aspect ratio,
+      // so block boundaries land on whole-pixel columns/rows for both landscape and vertical (Reels) video.
+      const sampleWidth = 64;
+      const sampleHeight = 64;
 
       let canvas = window.__movie2screenCanvas;
       if (!(canvas instanceof HTMLCanvasElement)) {
@@ -390,41 +432,42 @@ async function sampleVideoFrame(page, site, previousHistogram) {
       const context = canvas.getContext('2d', { willReadFrequently: true });
       context.drawImage(video, 0, 0, sampleWidth, sampleHeight);
       const imageData = context.getImageData(0, 0, sampleWidth, sampleHeight).data;
-      const pixelCount = sampleWidth * sampleHeight;
+
+      const blockWidth = sampleWidth / gridCols;
+      const blockHeight = sampleHeight / gridRows;
+      const blockCount = gridCols * gridRows;
       const histSize = binCount * 3;
-      const histogram = new Array(histSize).fill(0);
+      const blockHistograms = new Array(blockCount * histSize).fill(0);
+      const blockPixelCounts = new Array(blockCount).fill(0);
 
-      for (let index = 0; index < imageData.length; index += 4) {
-        const r = imageData[index];
-        const g = imageData[index + 1];
-        const b = imageData[index + 2];
-        const rBin = Math.min(binCount - 1, Math.floor(r / binWidth));
-        const gBin = Math.min(binCount - 1, Math.floor(g / binWidth));
-        const bBin = Math.min(binCount - 1, Math.floor(b / binWidth));
-        histogram[rBin] += 1;
-        histogram[binCount + gBin] += 1;
-        histogram[binCount * 2 + bBin] += 1;
-      }
+      for (let y = 0; y < sampleHeight; y += 1) {
+        const blockRow = Math.min(gridRows - 1, Math.floor(y / blockHeight));
+        for (let x = 0; x < sampleWidth; x += 1) {
+          const blockCol = Math.min(gridCols - 1, Math.floor(x / blockWidth));
+          const blockIndex = blockRow * gridCols + blockCol;
+          const pixelIndex = (y * sampleWidth + x) * 4;
 
-      for (let channel = 0; channel < 3; channel += 1) {
-        const offset = channel * binCount;
-        for (let b = 0; b < binCount; b += 1) {
-          histogram[offset + b] /= pixelCount;
+          const r = imageData[pixelIndex];
+          const g = imageData[pixelIndex + 1];
+          const b = imageData[pixelIndex + 2];
+          const rBin = Math.min(binCount - 1, Math.floor(r / binWidth));
+          const gBin = Math.min(binCount - 1, Math.floor(g / binWidth));
+          const bBin = Math.min(binCount - 1, Math.floor(b / binWidth));
+
+          const blockOffset = blockIndex * histSize;
+          blockHistograms[blockOffset + rBin] += 1;
+          blockHistograms[blockOffset + binCount + gBin] += 1;
+          blockHistograms[blockOffset + binCount * 2 + bBin] += 1;
+          blockPixelCounts[blockIndex] += 1;
         }
       }
 
-      let diffScore = 0;
-      if (Array.isArray(lastHistogram) && lastHistogram.length === histSize) {
-        let l1R = 0;
-        let l1G = 0;
-        let l1B = 0;
-        for (let b = 0; b < binCount; b += 1) {
-          l1R += Math.abs(histogram[b] - lastHistogram[b]);
-          l1G += Math.abs(histogram[binCount + b] - lastHistogram[binCount + b]);
-          l1B += Math.abs(histogram[binCount * 2 + b] - lastHistogram[binCount * 2 + b]);
+      for (let blockIndex = 0; blockIndex < blockCount; blockIndex += 1) {
+        const blockOffset = blockIndex * histSize;
+        const pixelCount = blockPixelCounts[blockIndex] || 1;
+        for (let bin = 0; bin < histSize; bin += 1) {
+          blockHistograms[blockOffset + bin] /= pixelCount;
         }
-
-        diffScore = ((l1R + l1G + l1B) / 6) * 100;
       }
 
       return {
@@ -432,8 +475,7 @@ async function sampleVideoFrame(page, site, previousHistogram) {
         ended: video.ended,
         paused: video.paused,
         videoTimeSec: video.currentTime || 0,
-        diffScore,
-        histogram: Array.from(histogram),
+        blockHistograms: Array.from(blockHistograms),
         boundingBox: {
           x: Math.max(0, rect.x),
           y: Math.max(0, rect.y),
@@ -444,11 +486,24 @@ async function sampleVideoFrame(page, site, previousHistogram) {
     },
     {
       siteName: site,
-      lastHistogram: previousHistogram,
       binCount: HIST_BINS,
-      binWidth: HIST_BIN_WIDTH
+      binWidth: HIST_BIN_WIDTH,
+      gridCols: GRID_COLS,
+      gridRows: GRID_ROWS
     }
   );
+
+  if (!snapshot.found) {
+    return snapshot;
+  }
+
+  snapshot.diffScore = computeBlockDiffScore(snapshot.blockHistograms, previousBlockHistograms, {
+    blockCount: BLOCK_COUNT,
+    histBins: HIST_BINS,
+    blockDiffThreshold: BLOCK_DIFF_THRESHOLD
+  });
+
+  return snapshot;
 }
 
 async function captureVideoScreenshot(page, boundingBox, destinationPath) {
