@@ -5,7 +5,15 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { parseArgs, parseJapaneseNumber, loadAnalyzed, addAnalyzed } = require('../scout');
+const {
+  parseArgs,
+  parseJapaneseNumber,
+  extractViewCountText,
+  selectViewCountText,
+  extractFollowerCountFromText,
+  loadAnalyzed,
+  addAnalyzed
+} = require('../scout');
 
 // ---------------------------------------------------------------------------
 // parseJapaneseNumber
@@ -53,6 +61,126 @@ function testParseJapaneseNumber_invalid() {
   assert.strictEqual(parseJapaneseNumber('---'), 0);
 }
 
+function testParseJapaneseNumber_labelPrefixNaN() {
+  // 数値の前に非数値の日本語ラベルが付いていても NaN にならず 0 を返す
+  assert.strictEqual(parseJapaneseNumber('フォロワー1.2万'), 0);
+  assert.strictEqual(parseJapaneseNumber('フォロワー'), 0);
+}
+
+// ---------------------------------------------------------------------------
+// extractViewCountText
+// ---------------------------------------------------------------------------
+
+function testExtractViewCountText_manSuffix() {
+  assert.strictEqual(extractViewCountText('1.2万回'), '1.2万');
+  assert.strictEqual(extractViewCountText('10万回視聴'), '10万');
+}
+
+function testExtractViewCountText_commaViews() {
+  assert.strictEqual(extractViewCountText('1,234回視聴'), '1,234');
+  assert.strictEqual(extractViewCountText('1,234 views'), '1,234');
+}
+
+function testExtractViewCountText_plainNumber() {
+  assert.strictEqual(extractViewCountText('156'), '156');
+}
+
+function testExtractViewCountText_noMatch() {
+  assert.strictEqual(extractViewCountText('フォローする'), null);
+  assert.strictEqual(extractViewCountText(''), null);
+  assert.strictEqual(extractViewCountText(null), null);
+  assert.strictEqual(extractViewCountText('いいね!他'), null);
+}
+
+// ---------------------------------------------------------------------------
+// selectViewCountText
+// ---------------------------------------------------------------------------
+
+function testSelectViewCountText_lastNumericIsView() {
+  // 実DOM順: いいね(先頭) → コメント → 再生(末尾)。hasViewIcon 無しでも末尾を採用。
+  const spans = [
+    { text: '3万', hasViewIcon: false },   // いいね数
+    { text: '144', hasViewIcon: false },   // コメント数
+    { text: '309.2万', hasViewIcon: false } // 再生数(末尾)
+  ];
+  assert.strictEqual(selectViewCountText(spans), '309.2万');
+}
+
+function testSelectViewCountText_prefersViewIcon() {
+  // hasViewIcon が付いた span を、末尾でなくても優先する。
+  const spans = [
+    { text: '309.2万', hasViewIcon: true }, // 再生数(アイコン付き)
+    { text: '3万', hasViewIcon: false },    // いいね数
+    { text: '144', hasViewIcon: false }     // コメント数
+  ];
+  assert.strictEqual(selectViewCountText(spans), '309.2万');
+}
+
+function testSelectViewCountText_noViewSpan() {
+  // 数値 span が無ければ null。
+  assert.strictEqual(selectViewCountText([{ text: 'フォロー', hasViewIcon: false }]), null);
+  assert.strictEqual(selectViewCountText([]), null);
+  assert.strictEqual(selectViewCountText(null), null);
+}
+
+function testSelectViewCountText_viewIconNonNumericFallsBack() {
+  // hasViewIcon:true でもテキストが非数値（空文字・ラベル）の場合は第1段が
+  // 有効候補を得られず、第2段（末尾の有効数値span）が採用される。
+  const spans = [
+    { text: '', hasViewIcon: true },          // アイコン付きだが空文字 → 第1段で無効
+    { text: 'フォロー中', hasViewIcon: true }, // アイコン付きだが非数値 → 第1段で無効
+    { text: '3万', hasViewIcon: false },       // いいね数
+    { text: '101.1万', hasViewIcon: false }    // 再生数(末尾) → 第2段で採用
+  ];
+  assert.strictEqual(selectViewCountText(spans), '101.1万');
+}
+
+function testSelectViewCountText_ignoresNonNumericSpans() {
+  // 数値でない span (空文字・ラベル) は無視し、有効な末尾の数値を選ぶ。
+  const spans = [
+    { text: '', hasViewIcon: false },
+    { text: '7776', hasViewIcon: false },      // いいね数
+    { text: 'いいね!', hasViewIcon: false },
+    { text: '101.1万', hasViewIcon: false }     // 再生数(末尾)
+  ];
+  assert.strictEqual(selectViewCountText(spans), '101.1万');
+}
+
+// ---------------------------------------------------------------------------
+// extractFollowerCountFromText
+// ---------------------------------------------------------------------------
+
+function testExtractFollowerCountFromText_jaConcatenated() {
+  // 日本語UI: ラベル・数値・「人」が空白なしで連結される
+  assert.strictEqual(extractFollowerCountFromText('フォロワー1,979人'), 1979);
+}
+
+function testExtractFollowerCountFromText_jaMan() {
+  assert.strictEqual(extractFollowerCountFromText('フォロワー1.2万人'), 12000);
+  assert.strictEqual(extractFollowerCountFromText('フォロワー 1.2万人'), 12000);
+}
+
+function testExtractFollowerCountFromText_enNumberFirst() {
+  assert.strictEqual(extractFollowerCountFromText('1,979 followers'), 1979);
+}
+
+function testExtractFollowerCountFromText_enLabelFirst() {
+  assert.strictEqual(extractFollowerCountFromText('Followers 1,979'), 1979);
+}
+
+function testExtractFollowerCountFromText_numberOnly() {
+  // title属性値のような数値のみのテキスト
+  assert.strictEqual(extractFollowerCountFromText('12.3万'), 123000);
+  assert.strictEqual(extractFollowerCountFromText('1,979'), 1979);
+}
+
+function testExtractFollowerCountFromText_noMatch() {
+  assert.strictEqual(extractFollowerCountFromText('フォローする'), 0);
+  assert.strictEqual(extractFollowerCountFromText(''), 0);
+  assert.strictEqual(extractFollowerCountFromText(null), 0);
+  assert.strictEqual(extractFollowerCountFromText('投稿はまだありません'), 0);
+}
+
 // ---------------------------------------------------------------------------
 // parseArgs
 // ---------------------------------------------------------------------------
@@ -86,6 +214,17 @@ function testParseArgs_invalidMaxReelsThrows() {
 
 function testParseArgs_invalidViralRatioThrows() {
   assert.throws(() => parseArgs(['user', '--viral-ratio', '-1']), /正の数値/);
+}
+
+function testParseArgs_dryRunFlag() {
+  const result = parseArgs(['testuser', '--dry-run']);
+  assert.strictEqual(result.username, 'testuser');
+  assert.strictEqual(result.dryRun, true);
+}
+
+function testParseArgs_dryRunDefaultFalse() {
+  const result = parseArgs(['testuser']);
+  assert.strictEqual(result.dryRun, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -158,12 +297,30 @@ const tests = [
   testParseJapaneseNumber_M,
   testParseJapaneseNumber_empty,
   testParseJapaneseNumber_invalid,
+  testParseJapaneseNumber_labelPrefixNaN,
+  testExtractViewCountText_manSuffix,
+  testExtractViewCountText_commaViews,
+  testExtractViewCountText_plainNumber,
+  testExtractViewCountText_noMatch,
+  testSelectViewCountText_lastNumericIsView,
+  testSelectViewCountText_prefersViewIcon,
+  testSelectViewCountText_noViewSpan,
+  testSelectViewCountText_viewIconNonNumericFallsBack,
+  testSelectViewCountText_ignoresNonNumericSpans,
+  testExtractFollowerCountFromText_jaConcatenated,
+  testExtractFollowerCountFromText_jaMan,
+  testExtractFollowerCountFromText_enNumberFirst,
+  testExtractFollowerCountFromText_enLabelFirst,
+  testExtractFollowerCountFromText_numberOnly,
+  testExtractFollowerCountFromText_noMatch,
   testParseArgs_usernameOnly,
   testParseArgs_withOptions,
   testParseArgs_noUsernameThrows,
   testParseArgs_unknownOptionThrows,
   testParseArgs_invalidMaxReelsThrows,
   testParseArgs_invalidViralRatioThrows,
+  testParseArgs_dryRunFlag,
+  testParseArgs_dryRunDefaultFalse,
   testLoadAnalyzed_noFile,
   testLoadAnalyzed_corruptFile,
   testAddAnalyzed_appendsEntry,

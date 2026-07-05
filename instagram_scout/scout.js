@@ -20,11 +20,14 @@ function parseArgs(argv) {
   let username = null;
   let maxReels = 30;
   let viralRatio = 10;
+  let dryRun = false;
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
 
-    if (token === '--max-reels') {
+    if (token === '--dry-run') {
+      dryRun = true;
+    } else if (token === '--max-reels') {
       const val = Number(argv[i + 1]);
       if (!Number.isInteger(val) || val <= 0) {
         throw new Error('--max-reels には正の整数を指定してください。');
@@ -49,10 +52,10 @@ function parseArgs(argv) {
   }
 
   if (!username) {
-    throw new Error('Instagramユーザー名を指定してください。\n使い方: node instagram_scout/scout.js <username> [--max-reels 30] [--viral-ratio 10]');
+    throw new Error('Instagramユーザー名を指定してください。\n使い方: node instagram_scout/scout.js <username> [--max-reels 30] [--viral-ratio 10] [--dry-run]');
   }
 
-  return { username, maxReels, viralRatio };
+  return { username, maxReels, viralRatio, dryRun };
 }
 
 // ---------------------------------------------------------------------------
@@ -63,28 +66,63 @@ function parseJapaneseNumber(text) {
 
   const cleaned = text.replace(/\s/g, '').replace(/,/g, '');
 
+  // parseFloat は文字列の先頭からしか数値を読まないため、「フォロワー1.2万」のように
+  // 数値の前に非数値のラベル文字が付いていると NaN になる。全分岐で NaN の場合は
+  // 0 を返すようにする（呼び出し側では事前に数値部分のみを渡す運用を想定）。
+  const parseWithUnit = (stripped, unitMultiplier) => {
+    const num = parseFloat(stripped);
+    return Number.isFinite(num) ? Math.round(num * unitMultiplier) : 0;
+  };
+
   if (cleaned.includes('億')) {
-    const num = parseFloat(cleaned.replace('億', ''));
-    return Math.round(num * 100_000_000);
+    return parseWithUnit(cleaned.replace('億', ''), 100_000_000);
   }
 
   if (cleaned.includes('万')) {
-    const num = parseFloat(cleaned.replace('万', ''));
-    return Math.round(num * 10_000);
+    return parseWithUnit(cleaned.replace('万', ''), 10_000);
   }
 
   if (cleaned.includes('K') || cleaned.includes('k')) {
-    const num = parseFloat(cleaned.replace(/[Kk]/, ''));
-    return Math.round(num * 1_000);
+    return parseWithUnit(cleaned.replace(/[Kk]/, ''), 1_000);
   }
 
   if (cleaned.includes('M') || cleaned.includes('m')) {
-    const num = parseFloat(cleaned.replace(/[Mm]/, ''));
-    return Math.round(num * 1_000_000);
+    return parseWithUnit(cleaned.replace(/[Mm]/, ''), 1_000_000);
   }
 
   const num = parseFloat(cleaned);
   return Number.isFinite(num) ? Math.round(num) : 0;
+}
+
+// ---------------------------------------------------------------------------
+// フォロワー数テキストの抽出 (純関数)
+// ---------------------------------------------------------------------------
+// 日本語UIでは「フォロワー1,979人」のようにラベル・数値・「人」が空白なしで
+// 連結されるため、split ベースではなく正規表現で数値部分を抜き出す。
+// 対応例: 「フォロワー1,979人」「フォロワー 1.2万人」「1,979 followers」「Followers 1,979」
+function extractFollowerCountFromText(text) {
+  if (!text) return 0;
+
+  // ラベルが先: 「フォロワー1,979人」「Followers 1,979」
+  const labelFirst = text.match(/(?:フォロワー|followers?)[^\d]*([\d,]+(?:\.\d+)?(?:万|億|[KkMm])?)/i);
+  if (labelFirst) {
+    const parsed = parseJapaneseNumber(labelFirst[1]);
+    if (parsed > 0) return parsed;
+  }
+
+  // 数値が先: 「1,979 followers」「1.2万人フォロワー」
+  const numberFirst = text.match(/([\d,]+(?:\.\d+)?(?:万|億|[KkMm])?)\s*(?:人)?\s*(?:フォロワー|followers?)/i);
+  if (numberFirst) {
+    const parsed = parseJapaneseNumber(numberFirst[1]);
+    if (parsed > 0) return parsed;
+  }
+
+  // テキスト全体が数値のみの場合 (title属性値 "1,979" など)
+  if (/^\s*[\d,]+(?:\.\d+)?(?:万|億|[KkMm])?\s*$/.test(text)) {
+    return parseJapaneseNumber(text.trim());
+  }
+
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -103,8 +141,22 @@ async function extractFollowerCount(page) {
     try {
       const elements = await page.$$(selector);
       for (const el of elements) {
+        // 最優先: span[title] の title 属性 (Instagramは正確な数値 "1,979" を持つことが多い)
+        try {
+          const titleValue = await el.$eval('span[title]', (span) => span.getAttribute('title')).catch(() => null);
+          if (titleValue) {
+            const parsed = parseJapaneseNumber(titleValue);
+            if (parsed > 0) {
+              console.log(`フォロワー数: ${parsed.toLocaleString()} (title属性: "${titleValue}")`);
+              return parsed;
+            }
+          }
+        } catch (_) {
+          // innerText での抽出へ
+        }
+
         const text = await el.innerText().catch(() => '');
-        const parsed = parseJapaneseNumber(text.trim().split(/\s/)[0]);
+        const parsed = extractFollowerCountFromText(text);
         if (parsed > 0) {
           console.log(`フォロワー数: ${parsed.toLocaleString()} (テキスト: "${text.trim()}")`);
           return parsed;
@@ -121,18 +173,15 @@ async function extractFollowerCount(page) {
     for (const span of spans) {
       const text = await span.innerText().catch(() => '');
       if (/フォロワー|followers/i.test(text)) {
-        // 直前の兄弟や親の数値を探す
+        // 親要素のテキストも含めて抽出を試みる
         const parentText = await span.evaluate((el) => {
           const parent = el.closest('li') || el.parentElement;
           return parent ? parent.innerText : '';
         });
-        const lines = parentText.split(/\s+/);
-        for (const line of lines) {
-          const parsed = parseJapaneseNumber(line);
-          if (parsed > 0) {
-            console.log(`フォロワー数: ${parsed.toLocaleString()} (テキスト: "${parentText.trim()}")`);
-            return parsed;
-          }
+        const parsed = extractFollowerCountFromText(parentText) || extractFollowerCountFromText(text);
+        if (parsed > 0) {
+          console.log(`フォロワー数: ${parsed.toLocaleString()} (テキスト: "${(parentText || text).trim()}")`);
+          return parsed;
         }
       }
     }
@@ -146,8 +195,7 @@ async function extractFollowerCount(page) {
     if (listItems.length >= 2) {
       const secondItem = listItems[1];
       const text = await secondItem.innerText().catch(() => '');
-      const firstToken = text.trim().split(/\s/)[0];
-      const parsed = parseJapaneseNumber(firstToken);
+      const parsed = extractFollowerCountFromText(text);
       if (parsed > 0) {
         console.log(`フォロワー数 (フォールバック): ${parsed.toLocaleString()} (テキスト: "${text.trim()}")`);
         return parsed;
@@ -157,8 +205,84 @@ async function extractFollowerCount(page) {
     // 無視
   }
 
+  // デバッグ: header の innerText 先頭500文字を出力して次回の原因調査を容易にする
+  try {
+    const headerText = await page.$eval('header', (el) => el.innerText).catch(() => '');
+    if (headerText) {
+      console.warn(`[debug] header innerText (先頭500文字):\n${headerText.slice(0, 500)}`);
+    } else {
+      console.warn('[debug] header 要素が見つからないか、テキストが空です。');
+    }
+  } catch (_) {
+    // 無視
+  }
+
   console.warn('フォロワー数の取得に失敗しました。0として続行します。');
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 視聴回数テキストの抽出 (純関数)
+// ---------------------------------------------------------------------------
+// 数字・カンマ・小数点・万/億/K/M/kmに加えて、「回」「回視聴」「views」等の
+// 後置語を許容する。マッチしない場合は null を返す（全文フォールバックはしない）。
+const VIEW_COUNT_TEXT_PATTERN = /^([\d,]+(?:\.\d+)?\s*(?:万|億|[KkMm])?)\s*(?:回視聴|回再生|回|views?|再生回数|再生)?$/i;
+
+function extractViewCountText(text) {
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  const match = trimmed.match(VIEW_COUNT_TEXT_PATTERN);
+  if (!match) return null;
+
+  const numericPortion = match[1].trim();
+  if (!numericPortion || !/\d/.test(numericPortion)) return null;
+
+  return numericPortion;
+}
+
+// ---------------------------------------------------------------------------
+// リールアンカー内 span 群から「再生数」テキストを選ぶ (純関数)
+// ---------------------------------------------------------------------------
+// Instagram のリールグリッドタイルは、アンカー内に
+//   いいね数(先頭) → コメント数 → 再生数(末尾)
+// の順で数値 span を持つ。さらに再生数 span だけが、▷再生アイコン
+// (日本語UIでは aria-label="カウントアイコンを見る") の svg を近傍に持つ。
+// そのため以下の2段構えで再生数を特定する:
+//   第1: hasViewIcon(=▷再生アイコン近傍) が付いた span のうち、数値として
+//        有効な最後のものを採用（言語UIに aria-label が依存するが最も確実）
+//   第2フォールバック: hasViewIcon が取れない場合、数値として有効な span の
+//        うち「最後」のものを採用（いいね=先頭・再生=末尾という DOM 順序を
+//        利用。aria-label に依存せず言語非依存）
+// spans は [{ text, hasViewIcon }] の配列（DOM 出現順）を想定。
+// どれも数値にならなければ null を返す（呼び出し側で 0 扱い）。
+//
+// 【既知のリスク】第2フォールバックは第1段が失敗した時のみ発動する。
+// 視聴回数オーバーレイを持たないタイル（ピン留めされた画像投稿など）では、
+// 末尾の数値 span がコメント数等になり、それを再生数として誤って拾う可能性がある。
+// 現状のリールタブ DOM（全タイルが再生数オーバーレイを持つ）では実害はないが、
+// DOM 構造が変わった場合はこの誤検出リスクに留意すること。
+function selectViewCountText(spans) {
+  if (!Array.isArray(spans) || spans.length === 0) return null;
+
+  // 第1: 再生アイコン近傍の span を優先（有効な最後のもの）
+  let iconCandidate = null;
+  for (const span of spans) {
+    if (span && span.hasViewIcon) {
+      const parsed = extractViewCountText(span.text);
+      if (parsed) iconCandidate = parsed;
+    }
+  }
+  if (iconCandidate) return iconCandidate;
+
+  // 第2フォールバック: 数値として有効な span のうち末尾のもの
+  let lastCandidate = null;
+  for (const span of spans) {
+    const parsed = span ? extractViewCountText(span.text) : null;
+    if (parsed) lastCandidate = parsed;
+  }
+  return lastCandidate;
 }
 
 // ---------------------------------------------------------------------------
@@ -195,21 +319,38 @@ async function scrapeReels(page, maxReels) {
       // 視聴回数のテキストを取得 (サムネイル上のオーバーレイ)
       let viewCount = 0;
       try {
-        // アンカー内のテキストノードやspan要素から視聴回数を探す
-        const viewText = await anchor.evaluate((el) => {
-          // 数字を含むspan/divを探す (再生回数は通常アンカー内の最後のspan)
-          const spans = el.querySelectorAll('span');
-          for (const span of spans) {
-            const t = span.innerText.trim();
-            // 数字・万・K・M・億を含む短いテキスト
-            if (/^[\d,.万億KkMm]+$/.test(t) && t.length > 0) {
-              return t;
+        // アンカー内のグリッドタイルは「いいね数(先頭)→コメント数→再生数(末尾)」の
+        // 順に数値 span を持ち、再生数 span だけが ▷再生アイコン
+        // (日本語UIでは svg[aria-label*="カウント"]) を近傍に持つ。
+        // ここでは各 span について { text, hasViewIcon } を収集する。
+        // page.evaluate 内は Node 側の関数を呼べないため、hasViewIcon の判定
+        // (再生アイコン近傍かどうか) だけをブラウザ側で行い、テキストの
+        // パース・span 選択は Node 側の selectViewCountText / extractViewCountText に委ねる。
+        const spanInfos = await anchor.evaluate((el) => {
+          // ▷再生アイコンの svg。日本語UI: aria-label="カウントアイコンを見る"。
+          // 言語差に備え aria-label に "カウント" / "view" / "play" を含むものを対象にする。
+          const isViewIcon = (svg) => {
+            const label = (svg.getAttribute('aria-label') || '').toLowerCase();
+            return label.includes('カウント') || label.includes('view') || label.includes('play') || label.includes('再生');
+          };
+
+          const spans = Array.from(el.querySelectorAll('span'));
+          return spans.map((span) => {
+            // span の親要素(html-div)に再生アイコン svg が同居しているか。
+            const parent = span.parentElement;
+            let hasViewIcon = false;
+            if (parent) {
+              const svgs = parent.querySelectorAll('svg');
+              for (const svg of svgs) {
+                if (isViewIcon(svg)) { hasViewIcon = true; break; }
+              }
             }
-          }
-          // フォールバック: アンカー全体のテキスト
-          return el.innerText.trim();
+            return { text: span.innerText, hasViewIcon };
+          });
         });
-        viewCount = parseJapaneseNumber(viewText);
+
+        const viewText = selectViewCountText(spanInfos);
+        viewCount = viewText ? parseJapaneseNumber(viewText) : 0;
       } catch (_) {
         viewCount = 0;
       }
@@ -318,15 +459,35 @@ function runBundle(pythonPath, reelUrl) {
 }
 
 // ---------------------------------------------------------------------------
+// playwright の解決
+// ---------------------------------------------------------------------------
+// instagram_scout 自体は node_modules を持たない。playwright は
+// movie2screen_shots 側の npm install で導入されるため、通常の require で
+// 見つからない場合は movie2screen_shots/node_modules からフォールバック解決する。
+function requirePlaywright() {
+  try {
+    return require('playwright');
+  } catch (err) {
+    if (err && err.code === 'MODULE_NOT_FOUND') {
+      return require(path.join(projectRoot, 'movie2screen_shots', 'node_modules', 'playwright'));
+    }
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // メイン処理
 // ---------------------------------------------------------------------------
 async function main() {
-  const { username, maxReels, viralRatio } = parseArgs(process.argv.slice(2));
+  const { username, maxReels, viralRatio, dryRun } = parseArgs(process.argv.slice(2));
 
   console.log('=== instagram_scout ===');
   console.log(`ユーザー: @${username}`);
   console.log(`最大リール数: ${maxReels}`);
   console.log(`バイラル閾値: フォロワー数 × ${viralRatio}`);
+  if (dryRun) {
+    console.log('[dry-run] モード: run_bundle.py の実行と analyzed.json への書き込みはスキップします。');
+  }
   console.log('');
 
   // .env の読み込み
@@ -343,7 +504,7 @@ async function main() {
   console.log('');
 
   // ブラウザ起動（テスト時に playwright がロードされないよう遅延 require）
-  const { chromium } = require('playwright');
+  const { chromium } = requirePlaywright();
   const context = await chromium.launchPersistentContext(profile.userDataDir, {
     executablePath: chromePath,
     headless: false,
@@ -354,6 +515,21 @@ async function main() {
       `--profile-directory=${profile.profileName}`
     ]
   });
+
+  // run_bundle.py (経由の capture.js) も同じ自動化用Chromeプロファイルを
+  // launchPersistentContext で開くため、スクレイピングが終わったら必ずこの
+  // ブラウザを閉じてから run_bundle.py を起動する。二重 close を避けるため
+  // フラグで管理する。
+  let contextClosed = false;
+  const closeContext = async () => {
+    if (contextClosed) return;
+    contextClosed = true;
+    await context.close();
+    console.log('ブラウザを閉じました。');
+  };
+
+  let reels;
+  let followers;
 
   try {
     // 既存タブを再利用する（capture.js と同じ方式）
@@ -372,15 +548,12 @@ async function main() {
     await page.waitForTimeout(2000);
 
     // フォロワー数の抽出
-    const followers = await extractFollowerCount(page);
+    followers = await extractFollowerCount(page);
     if (followers === 0) {
       throw new Error(
         'フォロワー数を取得できませんでした。ログイン状態やアカウント名を確認してください。'
       );
     }
-    const viralThreshold = followers * viralRatio;
-    console.log(`バイラル閾値: ${viralThreshold.toLocaleString()} 回以上の視聴`);
-    console.log('');
 
     // リールタブへ移動
     const reelsUrl = `https://www.instagram.com/${username}/reels/`;
@@ -391,58 +564,71 @@ async function main() {
     await page.waitForTimeout(2000);
 
     // リールのスクレイピング
-    const reels = await scrapeReels(page, maxReels);
-
-    // バイラルリールのフィルタリング
-    console.log('\n--- リール一覧 ---');
-    const viralReels = [];
-
-    for (const reel of reels) {
-      const isViral = reel.views >= viralThreshold;
-      const tag = isViral ? '[バイラル]' : '[通常]';
-      console.log(`${tag} ${reel.url}  視聴回数: ${reel.views.toLocaleString()}`);
-      if (isViral) {
-        viralReels.push(reel);
-      }
-    }
-
-    console.log(`\nバイラルリール: ${viralReels.length} 件 / 全 ${reels.length} 件`);
-
-    // analyzed.json の読み込み
-    const analyzedData = loadAnalyzed();
-    const analyzedUrls = new Set(analyzedData.analyzed.map((r) => r.url));
-
-    const unanalyzed = viralReels.filter((r) => !analyzedUrls.has(r.url));
-    const skipped = viralReels.length - unanalyzed.length;
-
-    if (skipped > 0) {
-      console.log(`分析済みのためスキップ: ${skipped} 件`);
-    }
-    console.log(`未分析バイラルリール: ${unanalyzed.length} 件\n`);
-
-    if (unanalyzed.length === 0) {
-      console.log('分析対象のリールはありません。');
-      return;
-    }
-
-    // run_bundle.py の実行
-    const pythonPath = resolvePython();
-
-    for (const reel of unanalyzed) {
-      const success = runBundle(pythonPath, reel.url);
-      if (success) {
-        addAnalyzed(analyzedData, reel.url, username);
-        console.log(`  analyzed.json に追加しました: ${reel.url}`);
-      } else {
-        console.warn(`  分析失敗のためスキップ: ${reel.url}`);
-      }
-    }
-
-    console.log('\n=== すべての処理が完了しました ===');
+    reels = await scrapeReels(page, maxReels);
   } finally {
-    await context.close();
-    console.log('ブラウザを閉じました。');
+    // スクレイピングが終わったら（成功・失敗にかかわらず）ブラウザを閉じる。
+    // これにより run_bundle.py 側の launchPersistentContext とプロファイルが競合しない。
+    await closeContext();
   }
+
+  const viralThreshold = followers * viralRatio;
+  console.log(`バイラル閾値: ${viralThreshold.toLocaleString()} 回以上の視聴`);
+  console.log('');
+
+  // バイラルリールのフィルタリング
+  console.log('\n--- リール一覧 ---');
+  const viralReels = [];
+
+  for (const reel of reels) {
+    const isViral = reel.views >= viralThreshold;
+    const tag = isViral ? '[バイラル]' : '[通常]';
+    console.log(`${tag} ${reel.url}  視聴回数: ${reel.views.toLocaleString()}`);
+    if (isViral) {
+      viralReels.push(reel);
+    }
+  }
+
+  console.log(`\nバイラルリール: ${viralReels.length} 件 / 全 ${reels.length} 件`);
+
+  // analyzed.json の読み込み
+  const analyzedData = loadAnalyzed();
+  const analyzedUrls = new Set(analyzedData.analyzed.map((r) => r.url));
+
+  const unanalyzed = viralReels.filter((r) => !analyzedUrls.has(r.url));
+  const skipped = viralReels.length - unanalyzed.length;
+
+  if (skipped > 0) {
+    console.log(`分析済みのためスキップ: ${skipped} 件`);
+  }
+  console.log(`未分析バイラルリール: ${unanalyzed.length} 件\n`);
+
+  if (unanalyzed.length === 0) {
+    console.log('分析対象のリールはありません。');
+    return;
+  }
+
+  if (dryRun) {
+    for (const reel of unanalyzed) {
+      console.log(`[dry-run] 分析対象: ${reel.url}`);
+    }
+    console.log('\n=== dry-run 完了（run_bundle.py は実行していません） ===');
+    return;
+  }
+
+  // run_bundle.py の実行
+  const pythonPath = resolvePython();
+
+  for (const reel of unanalyzed) {
+    const success = runBundle(pythonPath, reel.url);
+    if (success) {
+      addAnalyzed(analyzedData, reel.url, username);
+      console.log(`  analyzed.json に追加しました: ${reel.url}`);
+    } else {
+      console.warn(`  分析失敗のためスキップ: ${reel.url}`);
+    }
+  }
+
+  console.log('\n=== すべての処理が完了しました ===');
 }
 
 if (require.main === module) {
@@ -455,6 +641,9 @@ if (require.main === module) {
 module.exports = {
   parseArgs,
   parseJapaneseNumber,
+  extractViewCountText,
+  selectViewCountText,
+  extractFollowerCountFromText,
   loadAnalyzed,
   addAnalyzed,
   resolvePython
