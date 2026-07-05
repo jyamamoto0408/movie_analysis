@@ -31,6 +31,9 @@ movie2screen_shots/node_modules/
 movie2screen_shots/captures/
 movie2screen_shots/profile/
 
+# Claude Code ローカル設定（個人環境のパス・実行履歴を含むため管理外）
+.claude/
+
 # --- OS / エディタ ---
 .DS_Store
 Thumbs.db

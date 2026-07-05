@@ -27,7 +27,7 @@ npm.cmd install
 `.env.example` を参考に `.env` を作成し、環境に合わせて設定してください。
 
 ```env
-MOVIE2SCREEN_PROFILE_DIR=C:\Users\Fantas03\AppData\Local\movie2screen-shots\chrome-profile
+MOVIE2SCREEN_PROFILE_DIR=C:\Users\<YourUsername>\AppData\Local\movie2screen-shots\chrome-profile
 MOVIE2SCREEN_PROFILE_NAME=Default
 MOVIE2SCREEN_OUT=.\captures
 MOVIE2SCREEN_INTERVAL=5
